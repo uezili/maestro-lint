@@ -7,13 +7,13 @@
       "appId": "error",
       "tags": "off",
       "name": "off",
-      "env": "off",
+      "env": "error",
       "onFlowStart": "off",
       "onFlowComplete": "off",
       "invalidProperty": "warning"
     },
     "command": {
-      "invalidCommand": "error",
+      "invalidCommand": "info",
       "invalidProperty": "error",
       "missingValue": "error",
       "emptyValue": "warning"

@@ -1,5 +1,29 @@
-const yaml = require('js-yaml');
+const { parseDocument, LineCounter } = require('yaml');
 const { LIMITS } = require('./constants');
+
+function getErrorLocation(error, lineCounter) {
+  if (error.linePos && error.linePos.start) {
+    return {
+      line: error.linePos.start.line,
+      column: error.linePos.start.col
+    };
+  }
+
+  if (Array.isArray(error.pos) && error.pos.length > 0) {
+    const position = lineCounter.linePos(error.pos[0]);
+    if (position) {
+      return {
+        line: position.line,
+        column: position.col
+      };
+    }
+  }
+
+  return {
+    line: null,
+    column: null
+  };
+}
 
 /**
  * Detecta erros em um documento YAML específico com múltiplas tentativas
@@ -17,77 +41,78 @@ function detectErrorsInDocument(docText, lineOffset = 0) {
   while (iterations < LIMITS.MAX_YAML_PARSE_ITERATIONS) {
     iterations++;
 
-    try {
-      yaml.load(currentText);
+    const lineCounter = new LineCounter();
+    const doc = parseDocument(currentText, { lineCounter });
+
+    if (doc.errors.length === 0) {
       break;
-    } catch (error) {
-      const errorMsg = error.message;
-      const actualLine = error.mark && error.mark.line !== undefined ? error.mark.line + 1 + lineOffset : null;
+    }
 
-      const isParsingError =
-        errorMsg.toLowerCase().includes('indentation') ||
-        errorMsg.toLowerCase().includes('mapping') ||
-        errorMsg.toLowerCase().includes('sequence') ||
-        errorMsg.toLowerCase().includes('expected') ||
-        errorMsg.toLowerCase().includes('bad');
+    const error = doc.errors[0];
+    const errorMsg = error.message || 'Erro de parsing YAML';
+    const location = getErrorLocation(error, lineCounter);
+    const actualLine = location.line !== null ? location.line + lineOffset : null;
 
-      if (isParsingError) {
-        const alreadyReported = actualLine !== null && reportedLines.has(actualLine);
+    const isParsingError =
+      errorMsg.toLowerCase().includes('indentation') ||
+      errorMsg.toLowerCase().includes('mapping') ||
+      errorMsg.toLowerCase().includes('sequence') ||
+      errorMsg.toLowerCase().includes('expected') ||
+      errorMsg.toLowerCase().includes('bad');
 
-        let adjustedError = errorMsg;
-        if (!alreadyReported && lineOffset > 0 && error.mark && error.mark.line !== undefined) {
-          const lines = errorMsg.split('\n');
-          const adjustedLines = lines.map(line => {
-            return line.replace(/^\s*(\d+)\s*\|/, (match, lineNum) => {
-              const adjusted = parseInt(lineNum) + lineOffset;
-              return match.replace(lineNum, adjusted);
-            });
-          });
-          adjustedError = adjustedLines.join('\n');
-        }
+    if (!isParsingError) {
+      break;
+    }
 
-        if (!alreadyReported) {
-          errors.push(adjustedError);
-          if (actualLine !== null) {
-            reportedLines.add(actualLine);
+    const alreadyReported = actualLine !== null && reportedLines.has(actualLine);
+    let adjustedError = errorMsg;
+
+    if (actualLine !== null) {
+      const locationText =
+        location.column !== null
+          ? `Linha ${actualLine}, coluna ${location.column}`
+          : `Linha ${actualLine}`;
+      adjustedError = `${locationText}: ${errorMsg}`;
+    }
+
+    if (!alreadyReported) {
+      errors.push(adjustedError);
+      if (actualLine !== null) {
+        reportedLines.add(actualLine);
+      }
+    }
+
+    if (location.line !== null) {
+      const lines = currentText.split('\n');
+      const problemLineNum = location.line - 1;
+
+      if (problemLineNum >= 0 && problemLineNum < lines.length && !problemLines.has(problemLineNum)) {
+        const baseIndent = (lines[problemLineNum].match(/^(\s*)/) || ['', ''])[1].length;
+        let endLine = problemLineNum + 1;
+        while (endLine < lines.length) {
+          const line = lines[endLine];
+          if (!line.trim()) {
+            endLine++;
+            continue;
           }
-        }
-
-        if (error.mark && error.mark.line !== undefined) {
-          const lines = currentText.split('\n');
-          const problemLineNum = error.mark.line;
-
-          if (problemLineNum >= 0 && problemLineNum < lines.length && !problemLines.has(problemLineNum)) {
-            const baseIndent = (lines[problemLineNum].match(/^(\s*)/) || ['', ''])[1].length;
-            let endLine = problemLineNum + 1;
-            while (endLine < lines.length) {
-              const line = lines[endLine];
-              if (!line.trim()) {
-                endLine++;
-                continue;
-              }
-              const indent = (line.match(/^(\s*)/) || ['', ''])[1].length;
-              if (indent > baseIndent) {
-                endLine++;
-                continue;
-              }
-              break;
-            }
-
-            for (let i = problemLineNum; i < endLine; i++) {
-              problemLines.add(i);
-            }
-            lines.splice(problemLineNum, endLine - problemLineNum);
-            currentText = lines.join('\n');
-          } else {
-            break;
+          const indent = (line.match(/^(\s*)/) || ['', ''])[1].length;
+          if (indent > baseIndent) {
+            endLine++;
+            continue;
           }
-        } else {
           break;
         }
+
+        for (let i = problemLineNum; i < endLine; i++) {
+          problemLines.add(i);
+        }
+        lines.splice(problemLineNum, endLine - problemLineNum);
+        currentText = lines.join('\n');
       } else {
         break;
       }
+    } else {
+      break;
     }
   }
 
@@ -95,7 +120,7 @@ function detectErrorsInDocument(docText, lineOffset = 0) {
 }
 
 /**
- * Captura TODOS os erros de parsing da biblioteca js-yaml
+ * Captura TODOS os erros de parsing da biblioteca yaml
  * Trata documento de header e comandos separadamente
  * @param {string} text - Conteúdo do arquivo YAML completo
  * @returns {string[]} Array de TODOS os erros de indentação encontrados

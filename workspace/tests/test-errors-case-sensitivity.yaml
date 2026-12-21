@@ -4,7 +4,7 @@ tags:
   - wip
 name: '[TEST-002] - Teste de erros de capitalização'
 onFlowStart:
-  - runflow: workspace/commn/subflows/setup.yaml
+      file: 'workspace/commn/subflows/setup.yaml'
 onFlowComplete:
   - runFlow: workspace/common/subflows/teardown.yaml
 ---
