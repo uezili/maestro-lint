@@ -224,7 +224,7 @@ class LintEngine {
       }
     }
   }
-Indentation(text) {
+  _validateIndentation(text) {
     return IndentationValidator.validate(text);
   }
 
