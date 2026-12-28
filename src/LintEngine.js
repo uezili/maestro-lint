@@ -191,50 +191,59 @@ class LintEngine {
     let lineNumber = 1;
 
     while (index < text.length) {
-      const start = index;
-      const characterCode = text.charCodeAt(index);
+      const property = this._findPropertyToken(text, index);
 
-      if (this._isAsciiLetter(characterCode)) {
-        index++;
-        while (this._isAsciiLetter(text.charCodeAt(index))) {
-          index++;
-        }
-
-        if (text[index] === ':') {
-          const propName = text.slice(start, index);
-          const beforeMatch = text.substring(
-            Math.max(0, start - LIMITS.CONTEXT_WINDOW_BEFORE),
-            start
-          );
-          const propKey = `${propName}@${lineNumber}`;
-
-          if (!beforeMatch.includes('-') && !reportedProps.has(propKey)) {
-            reportedProps.add(propKey);
-
-            if (PROPERTY_TYPO_MAP[propName]) {
-              errors.push(
-                `Linha ${lineNumber}: Propriedade com erro de digitação "${propName}" deveria ser "${PROPERTY_TYPO_MAP[propName]}".`
-              );
-            }
-          }
-
-          index++;
-          while (text[index] === ' ' || text[index] === '\t') {
-            index++;
-          }
-          while (this._isWordCharacter(text.charCodeAt(index))) {
-            index++;
-          }
-          continue;
-        }
-
-        continue;
-      }
-
-      if (text[index] === '\n') {
+      if (property.name) {
+        this._reportPropertyTypo(text, property.name, index, lineNumber, reportedProps, errors);
+      } else if (text[index] === '\n') {
         lineNumber++;
       }
-      index++;
+      index = property.nextIndex;
+    }
+  }
+
+  _findPropertyToken(text, start) {
+    if (!this._isAsciiLetter(text.codePointAt(start))) {
+      return { name: null, nextIndex: start + 1 };
+    }
+
+    let end = start;
+    while (this._isAsciiLetter(text.codePointAt(end))) {
+      end++;
+    }
+
+    if (text[end] !== ':') {
+      return { name: null, nextIndex: end };
+    }
+
+    let nextIndex = end + 1;
+    while (text[nextIndex] === ' ' || text[nextIndex] === '\t') {
+      nextIndex++;
+    }
+    while (this._isWordCharacter(text.codePointAt(nextIndex))) {
+      nextIndex++;
+    }
+
+    return { name: text.slice(start, end), nextIndex };
+  }
+
+  _reportPropertyTypo(text, propName, index, lineNumber, reportedProps, errors) {
+    const beforeMatch = text.substring(
+      Math.max(0, index - LIMITS.CONTEXT_WINDOW_BEFORE),
+      index
+    );
+    const propKey = `${propName}@${lineNumber}`;
+
+    if (beforeMatch.includes('-') || reportedProps.has(propKey)) {
+      return;
+    }
+    reportedProps.add(propKey);
+
+    const expectedProperty = PROPERTY_TYPO_MAP[propName];
+    if (expectedProperty) {
+      errors.push(
+        `Linha ${lineNumber}: Propriedade com erro de digitação "${propName}" deveria ser "${expectedProperty}".`
+      );
     }
   }
 
