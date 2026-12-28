@@ -1,13 +1,12 @@
 const fs = require('fs');
-// js-yaml: usado para parsing de documentos YAML (yaml.load) — header (docs[0]) e seção de comandos (docs[1])
-const yaml = require('js-yaml');
-const { detectMultipleParsingErrors } = require('./YamlError');
+const { parseDocument, LineCounter } = require('yaml');
+const { detectMultipleParsingErrors, getErrorLocation } = require('./YamlError');
 const ErrorSeverityConverter = require('./ErrorSeverityConverter');
 const ValidationError = require('./validators/ValidationError');
 const ConfigManager = require('./ConfigManager');
 const RuleDetector = require('./RuleDetector');
 const { VALID_COMMANDS, LIMITS, PROPERTY_TYPO_MAP } = require('./constants');
-const { findSimilarString } = require('./helpers');
+const { findLineNumber, findSimilarString } = require('./helpers');
 const commandValidator = require('./validators/CommandValidator');
 const headerValidator = require('./validators/HeaderValidator');
 const IndentationValidator = require('./validators/IndentationValidator');
@@ -40,14 +39,14 @@ class LintEngine {
     let hasParsingError = false;
 
     try {
-      headerDoc = yaml.load(docs[0]);
+      headerDoc = this._parseYaml(docs[0]);
 
       if (!headerDoc) {
         errors.push('Arquivo YAML vazio ou inválido.');
         hasParsingError = true;
       }
     } catch (error) {
-      errors.push(...this._handleParsingError(error, text, docs[0]));
+      errors.push(...this._handleParsingError(error, text, 0));
       hasParsingError = true;
       headerDoc = null;
     }
@@ -99,42 +98,49 @@ class LintEngine {
     const errors = [];
     const docKeys = Object.keys(headerDoc);
 
-    const onFlowStartProp =
-      headerDoc.onFlowStart ||
-      (docKeys.find(k => k.toLowerCase() === 'onflowstart') &&
-        headerDoc[docKeys.find(k => k.toLowerCase() === 'onflowstart')]);
-
-    const onFlowCompleteProp =
-      headerDoc.onFlowComplete ||
-      (docKeys.find(k => k.toLowerCase() === 'onflowcomplete') &&
-        headerDoc[docKeys.find(k => k.toLowerCase() === 'onflowcomplete')]);
-
-    if (onFlowStartProp && Array.isArray(onFlowStartProp)) {
-      errors.push(...commandValidator.validate(onFlowStartProp, text));
-    }
-
-    if (onFlowCompleteProp && Array.isArray(onFlowCompleteProp)) {
-      errors.push(...commandValidator.validate(onFlowCompleteProp, text));
+    for (const flowName of ['onFlowStart', 'onFlowComplete']) {
+      const flowKey = docKeys.find(key => key.toLowerCase() === flowName.toLowerCase());
+      const flowCommand = headerDoc[flowName] || (flowKey && headerDoc[flowKey]);
+      errors.push(...this._validateFlowCommand(flowCommand, flowName, flowKey || flowName, text));
     }
 
     return errors;
   }
 
-  /**
-   * Valida seção de comandos
-   * @private
-   */
+  _validateFlowCommand(flowCommand, flowName, flowKey, text) {
+    if (!flowCommand) {
+      return [];
+    }
+
+    if (Array.isArray(flowCommand)) {
+      return commandValidator.validate(flowCommand, text);
+    }
+
+    const lineNumber =
+      typeof flowCommand === 'object' && Object.hasOwn(flowCommand, 'file')
+        ? findLineNumber(text, 'file:', flowKey)
+        : findLineNumber(text, flowKey);
+    return [
+      new ValidationError(
+        `${flowName} deve ter pelo menos uma propriedade: runFlow.`,
+        lineNumber
+      )
+    ];
+  }
+
   _validateCommandsSection(docs, text, hasParsingError) {
     const errors = [];
 
     if (docs.length > 1) {
       try {
-        const commands = yaml.load(docs[1]);
+        const commandsDoc = this._normalizeDocumentSection(docs[1]);
+        const commands = this._parseYaml(commandsDoc.content);
         if (Array.isArray(commands)) {
           errors.push(...commandValidator.validate(commands, text));
         }
       } catch (commandError) {
-        errors.push(...this._handleParsingError(commandError, text, docs[1]));
+        const commandsLineOffset = this._getCommandsLineOffset(docs[0]);
+        errors.push(...this._handleParsingError(commandError, text, commandsLineOffset));
         this._validateCommandsByPattern(text, errors);
       }
     }
@@ -146,21 +152,13 @@ class LintEngine {
     return errors;
   }
 
-  /**
-   * Valida comandos por pattern quando YAML falha
-   * @private
-   */
   _validateCommandsByPattern(text, errors) {
     this._validateCommandsPattern(text, errors);
     this._validatePropertiesPattern(text, errors);
   }
 
-  /**
-   * Valida comandos usando regex
-   * @private
-   */
   _validateCommandsPattern(text, errors) {
-    const commandPattern = /^\s*-\s+([a-zA-Z]+):/gm;
+    const commandPattern = /^[ \t]*-[ \t]+([a-zA-Z]+):/gm;
     let match;
 
     while ((match = commandPattern.exec(text)) !== null) {
@@ -187,60 +185,103 @@ class LintEngine {
     }
   }
 
-  /**
-   * Valida propriedades conhecidas com erros de digitação
-   * @private
-   */
   _validatePropertiesPattern(text, errors) {
-    const propertyPattern = /([a-zA-Z]+):\s*(\w+)?/gm;
     const reportedProps = new Set();
-    let match;
+    let index = 0;
+    let lineNumber = 1;
 
-    while ((match = propertyPattern.exec(text)) !== null) {
-      const beforeMatch = text.substring(Math.max(0, match.index - LIMITS.CONTEXT_WINDOW_BEFORE), match.index);
-      if (beforeMatch.includes('-')) {
-        continue;
+    while (index < text.length) {
+      const property = this._findPropertyToken(text, index);
+
+      if (property.name) {
+        this._reportPropertyTypo(text, property.name, index, lineNumber, reportedProps, errors);
+      } else if (text[index] === '\n') {
+        lineNumber++;
       }
-
-      const propName = match[1];
-      const lineNumber = text.substring(0, match.index).split('\n').length;
-      const propKey = `${propName}@${lineNumber}`;
-
-      if (reportedProps.has(propKey)) {
-        continue;
-      }
-      reportedProps.add(propKey);
-
-      if (PROPERTY_TYPO_MAP[propName]) {
-        errors.push(
-          `Linha ${lineNumber}: Propriedade com erro de digitação "${propName}" deveria ser "${PROPERTY_TYPO_MAP[propName]}".`
-        );
-      }
+      index = property.nextIndex;
     }
   }
 
-  /**
-   * Valida indentação de propriedades usando IndentationValidator
-   * @private
-   */
+  _findPropertyToken(text, start) {
+    if (!this._isAsciiLetter(text.codePointAt(start))) {
+      return { name: null, nextIndex: start + 1 };
+    }
+
+    let end = start;
+    while (this._isAsciiLetter(text.codePointAt(end))) {
+      end++;
+    }
+
+    if (text[end] !== ':') {
+      return { name: null, nextIndex: end };
+    }
+
+    let nextIndex = end + 1;
+    while (text[nextIndex] === ' ' || text[nextIndex] === '\t') {
+      nextIndex++;
+    }
+    while (this._isWordCharacter(text.codePointAt(nextIndex))) {
+      nextIndex++;
+    }
+
+    return { name: text.slice(start, end), nextIndex };
+  }
+
+  _reportPropertyTypo(text, propName, index, lineNumber, reportedProps, errors) {
+    const beforeMatch = text.substring(
+      Math.max(0, index - LIMITS.CONTEXT_WINDOW_BEFORE),
+      index
+    );
+    const propKey = `${propName}@${lineNumber}`;
+
+    if (beforeMatch.includes('-') || reportedProps.has(propKey)) {
+      return;
+    }
+    reportedProps.add(propKey);
+
+    const expectedProperty = PROPERTY_TYPO_MAP[propName];
+    if (expectedProperty) {
+      errors.push(
+        `Linha ${lineNumber}: Propriedade com erro de digitação "${propName}" deveria ser "${expectedProperty}".`
+      );
+    }
+  }
+
+  _isAsciiLetter(characterCode) {
+    return (
+      (characterCode >= 65 && characterCode <= 90) ||
+      (characterCode >= 97 && characterCode <= 122)
+    );
+  }
+
+  _isWordCharacter(characterCode) {
+    return (
+      this._isAsciiLetter(characterCode) ||
+      (characterCode >= 48 && characterCode <= 57) ||
+      characterCode === 95
+    );
+  }
+
   _validateIndentation(text) {
     return IndentationValidator.validate(text);
   }
 
-  /**
-   * Valida caminhos de arquivos usando FilePathValidator
-   * @private
-   */
   _validateFilePaths(text, currentFilePath) {
     return FilePathValidator.validate(text, currentFilePath);
   }
 
-  /**
-   * Trata erros de parsing
-   * @private
-   */
-  _handleParsingError(error, text) {
+  _handleParsingError(error, text, lineOffset = 0) {
     const errors = [];
+
+    if (error && typeof error === 'object' && error.line !== undefined) {
+      const absoluteLine = typeof error.line === 'number' ? error.line + lineOffset : error.line;
+      const { diagram } = this._sanitizeYamlErrorMessage(error.message);
+      const location = `Linha ${absoluteLine}`;
+      const baseMessage = `Erro de parsing YAML: ${location}`;
+      errors.push(diagram ? `${baseMessage}\n\n${diagram}` : baseMessage);
+      return errors;
+    }
+
     const parsingErrors = detectMultipleParsingErrors(text);
 
     if (parsingErrors.length > 0) {
@@ -261,10 +302,132 @@ class LintEngine {
     return errors;
   }
 
-  /**
-   * Detecta se um arquivo é um subflow
-   * @private
-   */
+  _normalizeDocumentSection(docText) {
+    if (typeof docText !== 'string') {
+      return { content: '' };
+    }
+
+    if (docText.startsWith('\r\n')) {
+      return { content: docText.slice(2) };
+    }
+
+    if (docText.startsWith('\n')) {
+      return { content: docText.slice(1) };
+    }
+
+    return { content: docText };
+  }
+
+  _getCommandsLineOffset(headerDocText) {
+    if (typeof headerDocText !== 'string' || headerDocText.length === 0) {
+      return 0;
+    }
+
+    return headerDocText.split('\n').length;
+  }
+
+  _sanitizeYamlErrorMessage(message) {
+    if (typeof message !== 'string') {
+      return {
+        summary: 'Erro de parsing YAML',
+        diagram: ''
+      };
+    }
+
+    const lines = message.split('\n');
+    const firstLine = (lines.shift() || '').trim();
+    const summary = this._stripYamlErrorLocation(firstLine) || 'Erro de parsing YAML';
+    const diagram = lines.join('\n').trim();
+
+    return {
+      summary,
+      diagram
+    };
+  }
+
+  _parseYaml(text) {
+    const lineCounter = new LineCounter();
+    const doc = parseDocument(text, { lineCounter });
+
+    if (doc.errors.length > 0) {
+      const primaryError = doc.errors[0];
+      const error = new Error(primaryError.message || 'Erro de parsing YAML');
+      const location = getErrorLocation(primaryError, lineCounter);
+
+      error.name = 'YAMLParseError';
+      error.line = location.line;
+      error.column = location.column;
+      error.yamlDocument = doc;
+      throw error;
+    }
+
+    this._lastParsedDocument = doc;
+    return doc.toJS();
+  }
+
+  _stripYamlErrorLocation(message) {
+    const marker = 'at line';
+    const lowerMessage = message.toLowerCase();
+    const markerIndex = lowerMessage.lastIndexOf(marker);
+
+    if (markerIndex <= 0 || !this._isHorizontalWhitespace(message[markerIndex - 1])) {
+      return message;
+    }
+
+    let index = markerIndex + marker.length;
+    let whitespaceCount = 0;
+    while (this._isHorizontalWhitespace(message[index])) {
+      index++;
+      whitespaceCount++;
+    }
+    if (whitespaceCount === 0) {
+      return message;
+    }
+
+    const lineStart = index;
+    while (this._isDigit(message[index])) {
+      index++;
+    }
+    if (index === lineStart || message[index] !== ',') {
+      return message;
+    }
+
+    index++;
+    while (this._isHorizontalWhitespace(message[index])) {
+      index++;
+    }
+    if (lowerMessage.slice(index, index + 6) !== 'column') {
+      return message;
+    }
+
+    index += 6;
+    while (this._isHorizontalWhitespace(message[index])) {
+      index++;
+    }
+
+    const columnStart = index;
+    while (this._isDigit(message[index])) {
+      index++;
+    }
+    if (index === columnStart) {
+      return message;
+    }
+
+    if (message[index] === ':') {
+      index++;
+    }
+
+    return index === message.length ? message.slice(0, markerIndex).trimEnd() : message;
+  }
+
+  _isHorizontalWhitespace(character) {
+    return character === ' ' || character === '\t';
+  }
+
+  _isDigit(character) {
+    return character >= '0' && character <= '9';
+  }
+
   _isSubflow(filePath) {
     const normalizedPath = filePath.replace(/\\/g, '/');
     return SUBFLOW_PATTERN.test(normalizedPath);
