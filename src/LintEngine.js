@@ -186,32 +186,73 @@ class LintEngine {
   }
 
   _validatePropertiesPattern(text, errors) {
-    const propertyPattern = /([a-zA-Z]+):[ \t]*(\w+)?/gm;
     const reportedProps = new Set();
-    let match;
+    let index = 0;
+    let lineNumber = 1;
 
-    while ((match = propertyPattern.exec(text)) !== null) {
-      const beforeMatch = text.substring(Math.max(0, match.index - LIMITS.CONTEXT_WINDOW_BEFORE), match.index);
-      if (beforeMatch.includes('-')) {
+    while (index < text.length) {
+      const start = index;
+      const characterCode = text.charCodeAt(index);
+
+      if (this._isAsciiLetter(characterCode)) {
+        index++;
+        while (this._isAsciiLetter(text.charCodeAt(index))) {
+          index++;
+        }
+
+        if (text[index] === ':') {
+          const propName = text.slice(start, index);
+          const beforeMatch = text.substring(
+            Math.max(0, start - LIMITS.CONTEXT_WINDOW_BEFORE),
+            start
+          );
+          const propKey = `${propName}@${lineNumber}`;
+
+          if (!beforeMatch.includes('-') && !reportedProps.has(propKey)) {
+            reportedProps.add(propKey);
+
+            if (PROPERTY_TYPO_MAP[propName]) {
+              errors.push(
+                `Linha ${lineNumber}: Propriedade com erro de digitação "${propName}" deveria ser "${PROPERTY_TYPO_MAP[propName]}".`
+              );
+            }
+          }
+
+          index++;
+          while (text[index] === ' ' || text[index] === '\t') {
+            index++;
+          }
+          while (this._isWordCharacter(text.charCodeAt(index))) {
+            index++;
+          }
+          continue;
+        }
+
         continue;
       }
 
-      const propName = match[1];
-      const lineNumber = text.substring(0, match.index).split('\n').length;
-      const propKey = `${propName}@${lineNumber}`;
-
-      if (reportedProps.has(propKey)) {
-        continue;
+      if (text[index] === '\n') {
+        lineNumber++;
       }
-      reportedProps.add(propKey);
-
-      if (PROPERTY_TYPO_MAP[propName]) {
-        errors.push(
-          `Linha ${lineNumber}: Propriedade com erro de digitação "${propName}" deveria ser "${PROPERTY_TYPO_MAP[propName]}".`
-        );
-      }
+      index++;
     }
   }
+
+  _isAsciiLetter(characterCode) {
+    return (
+      (characterCode >= 65 && characterCode <= 90) ||
+      (characterCode >= 97 && characterCode <= 122)
+    );
+  }
+
+  _isWordCharacter(characterCode) {
+    return (
+      this._isAsciiLetter(characterCode) ||
+      (characterCode >= 48 && characterCode <= 57) ||
+      characterCode === 95
+    );
+  }
+
   _validateIndentation(text) {
     return IndentationValidator.validate(text);
   }
@@ -286,9 +327,7 @@ class LintEngine {
 
     const lines = message.split('\n');
     const firstLine = (lines.shift() || '').trim();
-    const summary =
-      firstLine.replace(/[ \t]+at line[ \t]+\d+,[ \t]*column[ \t]+\d+:?$/i, '').trim() ||
-      'Erro de parsing YAML';
+    const summary = this._stripYamlErrorLocation(firstLine) || 'Erro de parsing YAML';
     const diagram = lines.join('\n').trim();
 
     return {
@@ -315,6 +354,69 @@ class LintEngine {
 
     this._lastParsedDocument = doc;
     return doc.toJS();
+  }
+
+  _stripYamlErrorLocation(message) {
+    const marker = 'at line';
+    const lowerMessage = message.toLowerCase();
+    const markerIndex = lowerMessage.lastIndexOf(marker);
+
+    if (markerIndex <= 0 || !this._isHorizontalWhitespace(message[markerIndex - 1])) {
+      return message;
+    }
+
+    let index = markerIndex + marker.length;
+    let whitespaceCount = 0;
+    while (this._isHorizontalWhitespace(message[index])) {
+      index++;
+      whitespaceCount++;
+    }
+    if (whitespaceCount === 0) {
+      return message;
+    }
+
+    const lineStart = index;
+    while (this._isDigit(message[index])) {
+      index++;
+    }
+    if (index === lineStart || message[index] !== ',') {
+      return message;
+    }
+
+    index++;
+    while (this._isHorizontalWhitespace(message[index])) {
+      index++;
+    }
+    if (lowerMessage.slice(index, index + 6) !== 'column') {
+      return message;
+    }
+
+    index += 6;
+    while (this._isHorizontalWhitespace(message[index])) {
+      index++;
+    }
+
+    const columnStart = index;
+    while (this._isDigit(message[index])) {
+      index++;
+    }
+    if (index === columnStart) {
+      return message;
+    }
+
+    if (message[index] === ':') {
+      index++;
+    }
+
+    return index === message.length ? message.slice(0, markerIndex).trimEnd() : message;
+  }
+
+  _isHorizontalWhitespace(character) {
+    return character === ' ' || character === '\t';
+  }
+
+  _isDigit(character) {
+    return character >= '0' && character <= '9';
   }
 
   _isSubflow(filePath) {
