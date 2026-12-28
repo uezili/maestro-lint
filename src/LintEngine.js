@@ -1,6 +1,6 @@
 const fs = require('fs');
 const { parseDocument, LineCounter } = require('yaml');
-const { detectMultipleParsingErrors } = require('./YamlError');
+const { detectMultipleParsingErrors, getErrorLocation } = require('./YamlError');
 const ErrorSeverityConverter = require('./ErrorSeverityConverter');
 const ValidationError = require('./validators/ValidationError');
 const ConfigManager = require('./ConfigManager');
@@ -97,47 +97,35 @@ class LintEngine {
   _validateFlowCommands(headerDoc, text) {
     const errors = [];
     const docKeys = Object.keys(headerDoc);
-    const onFlowStartKey = docKeys.find(k => k.toLowerCase() === 'onflowstart');
-    const onFlowCompleteKey = docKeys.find(k => k.toLowerCase() === 'onflowcomplete');
 
-    const onFlowStartProp =
-      headerDoc.onFlowStart ||
-      (onFlowStartKey && headerDoc[onFlowStartKey]);
-
-    const onFlowCompleteProp =
-      headerDoc.onFlowComplete ||
-      (onFlowCompleteKey && headerDoc[onFlowCompleteKey]);
-
-    if (onFlowStartProp) {
-      if (Array.isArray(onFlowStartProp)) {
-        errors.push(...commandValidator.validate(onFlowStartProp, text));
-      } else {
-        const lineNumber =
-          typeof onFlowStartProp === 'object' && Object.hasOwn(onFlowStartProp, 'file')
-            ? findLineNumber(text, 'file:', onFlowStartKey || 'onFlowStart')
-            : findLineNumber(text, onFlowStartKey || 'onFlowStart');
-        errors.push(
-          new ValidationError('onFlowStart deve ter pelo menos uma propriedade: runFlow.', lineNumber)
-        );
-      }
-    }
-
-    if (onFlowCompleteProp) {
-      if (Array.isArray(onFlowCompleteProp)) {
-        errors.push(...commandValidator.validate(onFlowCompleteProp, text));
-      } else {
-        const lineNumber =
-          typeof onFlowCompleteProp === 'object' &&
-          Object.hasOwn(onFlowCompleteProp, 'file')
-            ? findLineNumber(text, 'file:', onFlowCompleteKey || 'onFlowComplete')
-            : findLineNumber(text, onFlowCompleteKey || 'onFlowComplete');
-        errors.push(
-          new ValidationError('onFlowComplete deve ter pelo menos uma propriedade: runFlow.', lineNumber)
-        );
-      }
+    for (const flowName of ['onFlowStart', 'onFlowComplete']) {
+      const flowKey = docKeys.find(key => key.toLowerCase() === flowName.toLowerCase());
+      const flowCommand = headerDoc[flowName] || (flowKey && headerDoc[flowKey]);
+      errors.push(...this._validateFlowCommand(flowCommand, flowName, flowKey || flowName, text));
     }
 
     return errors;
+  }
+
+  _validateFlowCommand(flowCommand, flowName, flowKey, text) {
+    if (!flowCommand) {
+      return [];
+    }
+
+    if (Array.isArray(flowCommand)) {
+      return commandValidator.validate(flowCommand, text);
+    }
+
+    const lineNumber =
+      typeof flowCommand === 'object' && Object.hasOwn(flowCommand, 'file')
+        ? findLineNumber(text, 'file:', flowKey)
+        : findLineNumber(text, flowKey);
+    return [
+      new ValidationError(
+        `${flowName} deve ter pelo menos uma propriedade: runFlow.`,
+        lineNumber
+      )
+    ];
   }
 
   _validateCommandsSection(docs, text, hasParsingError) {
@@ -170,7 +158,7 @@ class LintEngine {
   }
 
   _validateCommandsPattern(text, errors) {
-    const commandPattern = /^\s*-\s+([a-zA-Z]+):/gm;
+    const commandPattern = /^[ \t]*-[ \t]+([a-zA-Z]+):/gm;
     let match;
 
     while ((match = commandPattern.exec(text)) !== null) {
@@ -198,7 +186,7 @@ class LintEngine {
   }
 
   _validatePropertiesPattern(text, errors) {
-    const propertyPattern = /([a-zA-Z]+):\s*(\w+)?/gm;
+    const propertyPattern = /([a-zA-Z]+):[ \t]*(\w+)?/gm;
     const reportedProps = new Set();
     let match;
 
@@ -298,7 +286,9 @@ class LintEngine {
 
     const lines = message.split('\n');
     const firstLine = (lines.shift() || '').trim();
-    const summary = firstLine.replace(/\s+at line\s+\d+,\s*column\s+\d+:?$/i, '').trim() || 'Erro de parsing YAML';
+    const summary =
+      firstLine.replace(/[ \t]+at line[ \t]+\d+,[ \t]*column[ \t]+\d+:?$/i, '').trim() ||
+      'Erro de parsing YAML';
     const diagram = lines.join('\n').trim();
 
     return {
@@ -314,7 +304,7 @@ class LintEngine {
     if (doc.errors.length > 0) {
       const primaryError = doc.errors[0];
       const error = new Error(primaryError.message || 'Erro de parsing YAML');
-      const location = this._resolveYamlErrorLocation(primaryError, lineCounter);
+      const location = getErrorLocation(primaryError, lineCounter);
 
       error.name = 'YAMLParseError';
       error.line = location.line;
@@ -325,30 +315,6 @@ class LintEngine {
 
     this._lastParsedDocument = doc;
     return doc.toJS();
-  }
-
-  _resolveYamlErrorLocation(error, lineCounter) {
-    if (error.linePos && error.linePos.start) {
-      return {
-        line: error.linePos.start.line,
-        column: error.linePos.start.col
-      };
-    }
-
-    if (Array.isArray(error.pos) && error.pos.length > 0) {
-      const position = lineCounter.linePos(error.pos[0]);
-      if (position) {
-        return {
-          line: position.line,
-          column: position.col
-        };
-      }
-    }
-
-    return {
-      line: null,
-      column: null
-    };
   }
 
   _isSubflow(filePath) {

@@ -2,7 +2,7 @@ const { parseDocument, LineCounter } = require('yaml');
 const { LIMITS } = require('./constants');
 
 function getErrorLocation(error, lineCounter) {
-  if (error.linePos && error.linePos.start) {
+  if (error.linePos?.start) {
     return {
       line: error.linePos.start.line,
       column: error.linePos.start.col
@@ -146,5 +146,6 @@ function detectMultipleParsingErrors(text) {
 }
 
 module.exports = {
-  detectMultipleParsingErrors
+  detectMultipleParsingErrors,
+  getErrorLocation
 };
